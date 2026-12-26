@@ -3,7 +3,7 @@
  */
 
 import { AssetCopier } from './asset-copier.js';
-import { AssetScanner, checkBrokenLinks, inferType } from './asset-scanner.js';
+import { AssetScanner, checkBrokenLinks, getAssetUrl, inferType } from './asset-scanner.js';
 import { AssetUpdater } from './asset-updater.js';
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
@@ -90,7 +90,8 @@ export class AssetReportApp extends HandlebarsApplicationMixin(ApplicationV2) {
   /** @override */
   static DEFAULT_OPTIONS = {
     id: 'pack-my-world-report',
-    classes: ['pack-my-world'],
+    // The report's colours are designed for a dark window, so it ignores the user's light theme.
+    classes: ['pack-my-world', 'themed', 'theme-dark'],
     tag: 'div',
     window: {
       title: 'Pack My World — Asset Report',
@@ -262,13 +263,14 @@ export class AssetReportApp extends HandlebarsApplicationMixin(ApplicationV2) {
           ? original.substring(0, original.lastIndexOf('/'))
           : '';
 
-        new foundry.applications.apps.FilePicker({
+        const FilePickerClass = foundry.applications.apps.FilePicker.implementation;
+        new FilePickerClass({
           type: fpType,
           current: currentDir,
           callback: (selectedPath) => {
             this._commitPathEdit(original, selectedPath);
           }
-        }).render(true);
+        }).render({ force: true });
       });
     });
   }
@@ -528,7 +530,7 @@ export class AssetReportApp extends HandlebarsApplicationMixin(ApplicationV2) {
       return;
     }
     if (doctype === 'scene') doc.view();
-    else doc.sheet.render(true);
+    else doc.sheet.render({ force: true });
   }
 
   /**
@@ -565,10 +567,9 @@ export class AssetReportApp extends HandlebarsApplicationMixin(ApplicationV2) {
       new foundry.applications.apps.ImagePopout({
         src: path,
         window: { title: path.split('/').pop() }
-      }).render(true);
+      }).render({ force: true });
     } else {
-      const url = path.startsWith('http') ? path : `${window.location.origin}/${path}`;
-      window.open(url, '_blank');
+      window.open(getAssetUrl(path), '_blank');
     }
   }
 
@@ -713,7 +714,7 @@ export class AssetReportApp extends HandlebarsApplicationMixin(ApplicationV2) {
    */
   async _browseAllFiles(source, dir, depth = 0) {
     if (depth > 6) return [];
-    const FP = foundry?.applications?.apps?.FilePicker?.implementation ?? FilePicker;
+    const FP = foundry.applications.apps.FilePicker.implementation;
     let result;
     try {
       result = await FP.browse(source, dir || '.');
@@ -737,7 +738,7 @@ export class AssetReportApp extends HandlebarsApplicationMixin(ApplicationV2) {
     const confirmed = await foundry.applications.api.DialogV2.confirm({
       window: { title: 'Pack My World — Copy Files' },
       content: `
-        <p>This will copy <strong>${this._assets.filter(a => !a.isAlreadyInWorld).length} files</strong>
+        <p>This will copy <strong>${new Set(this._assets.filter(a => !a.isAlreadyInWorld).map(a => a.proposedPath)).size} files</strong>
         into <code>worlds/${game.world.id}/my-assets/</code>.</p>
         <p>This process can take a long time depending on the number and size of assets.
         Do not close Foundry while it is running.</p>

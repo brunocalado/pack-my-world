@@ -19,7 +19,7 @@ const PackMyWorld = {
     ui.notifications.info('Pack My World: Scanning world assets...');
     const assets = await AssetScanner.scan();
     const app = new AssetReportApp(assets);
-    await app.render(true);
+    await app.render({ force: true });
     app._onCheckLinks();
   }
 };

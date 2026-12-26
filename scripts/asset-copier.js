@@ -2,6 +2,8 @@
  * @import { AssetEntry } from './asset-scanner.js'
  */
 
+import { getAssetUrl } from './asset-scanner.js';
+
 /**
  * Handles copying assets from their original locations into the world's my-assets/ folder.
  * Uses foundry.applications.apps.FilePicker.implementation.upload for each file.
@@ -20,8 +22,11 @@ export class AssetCopier {
    *   A map from originalPath to its copy result.
    */
   static async copyAll(assets, onProgress) {
-    // Only process entries that are not already inside the world.
-    const todo = assets.filter(a => !a.isAlreadyInWorld);
+    // Only process entries that are not already inside the world, and each destination once:
+    // the same file is usually referenced by many documents.
+    const byDestination = new Map();
+    for (const a of assets) if (!a.isAlreadyInWorld) byDestination.set(a.proposedPath, a);
+    const todo = [...byDestination.values()];
     const results = new Map();
     const total = todo.length;
 
@@ -60,9 +65,8 @@ export class AssetCopier {
       const destFolder = proposedPath.slice(0, lastSlash);
       const destFilename = proposedPath.slice(lastSlash + 1);
 
-      // Fetch the file as a Blob. For local paths Foundry serves them relative to its root.
-      const fetchUrl = entry.isExternal ? originalPath : `/${originalPath}`;
-      const response = await fetch(fetchUrl);
+      // Fetch the file as a Blob.
+      const response = await fetch(getAssetUrl(originalPath));
       if (!response.ok) {
         console.warn(`Pack My World | Fetch failed for "${originalPath}" (HTTP ${response.status}) — skipping.`);
         return { status: 'error', error: `HTTP ${response.status}` };
@@ -73,7 +77,10 @@ export class AssetCopier {
       // Ensure destination directory exists before uploading.
       await AssetCopier._ensureDirectory(destFolder);
 
-      await foundry.applications.apps.FilePicker.implementation.upload('data', destFolder, file, {}, { notify: false });
+      // upload() reports most failures through its return value instead of throwing.
+      const uploaded = await foundry.applications.apps.FilePicker.implementation
+        .upload('data', destFolder, file, {}, { notify: false });
+      if (!uploaded?.path) throw new Error('Upload rejected by the server');
       return { status: 'success', error: null };
     } catch (err) {
       console.warn(`Pack My World | Error copying "${originalPath}": ${err.message}`);

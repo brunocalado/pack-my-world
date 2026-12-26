@@ -27,9 +27,24 @@ function isAlreadyInWorld(path) {
   return typeof path === 'string' && path.startsWith(WORLD_PREFIX());
 }
 
-/** @param {string} path @returns {boolean} */
+/**
+ * Foundry resolves random token images with globs: "Acid*", "Acid*.webp", "Acid{1,2}.webp".
+ * @param {string} path
+ * @returns {boolean}
+ */
 function isWildcardPath(path) {
-  return typeof path === 'string' && path.trimEnd().endsWith('*');
+  return typeof path === 'string' && !isExternalUrl(path) && /[*{]/.test(path);
+}
+
+/**
+ * Builds the URL a local asset is served from, honouring the server's route prefix.
+ * "#" and "?" are legal in filenames but would otherwise end the URL's path.
+ * @param {string} path
+ * @returns {string}
+ */
+export function getAssetUrl(path) {
+  if (isExternalUrl(path)) return path;
+  return foundry.utils.getRoute(path.replace(/#/g, '%23').replace(/\?/g, '%3F'));
 }
 
 /**
@@ -53,12 +68,17 @@ export function inferType(path) {
  * @returns {string}
  */
 function sanitizeFilename(filename) {
-  return decodeURIComponent(filename)
+  let decoded = filename;
+  try { decoded = decodeURIComponent(filename); } catch { /* keep as-is if malformed */ }
+  const clean = decoded
+    .normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/\s+/g, '-')
     .replace(/[^a-z0-9-]/g, '-')
     .replace(/-{2,}/g, '-')
     .replace(/^-+|-+$/g, '');
+  // A name with no Latin letters or digits at all would otherwise become an empty string.
+  return clean || 'asset';
 }
 
 /**
@@ -92,72 +112,49 @@ function buildProposedPath(originalPath) {
   }
   let decoded = originalPath;
   try { decoded = decodeURIComponent(originalPath); } catch { /* keep as-is if malformed */ }
+  decoded = decoded.replace(/^\/+/, '');
   const { dir, name, ext } = splitPath(decoded);
   return MY_ASSETS_PREFIX() + dir + sanitizeFilename(name) + ext.toLowerCase();
 }
 
 /**
- * For a wildcard path like "modules/dh/token/Acid-Burrower*", returns the
- * equivalent wildcard path inside my-assets/ so Foundry can still resolve it.
- * e.g. → "worlds/<id>/my-assets/modules/dh/token/acid-burrower*"
- * @param {string} wildcardPath
+ * Destination of a file matched by a wildcard. The filename is kept untouched, so the
+ * same glob still matches the same files once it points inside my-assets/.
+ * @param {string} filePath - A concrete file, or the wildcard path itself.
  * @returns {string}
  */
-function buildProposedWildcardPath(wildcardPath) {
-  const prefix = wildcardPath.slice(0, -1);
-  let decoded = prefix;
-  try { decoded = decodeURIComponent(prefix); } catch { /* keep as-is if malformed */ }
-  const { dir, name } = splitPath(decoded);
-  return MY_ASSETS_PREFIX() + dir + sanitizeFilename(name) + '*';
+export function buildProposedWildcardPath(filePath) {
+  let decoded = filePath;
+  try { decoded = decodeURIComponent(filePath); } catch { /* keep as-is if malformed */ }
+  return MY_ASSETS_PREFIX() + decoded;
 }
 
 /**
- * Returns the FilePicker class, compatible with Foundry v13+ namespaced API
- * and older versions that expose it as a global.
- * @returns {typeof FilePicker}
- */
-function getFilePicker() {
-  return foundry?.applications?.apps?.FilePicker?.implementation ?? FilePicker;
-}
-
-/**
- * Resolves a wildcard path to the list of real files it matches using FilePicker.browse.
+ * Resolves a wildcard path to the list of real files it matches.
  * Returns an empty array if the directory cannot be browsed (permissions, missing folder).
  * @param {string} wildcardPath - e.g. "modules/dh/token/Acid-Burrower*"
  * @returns {Promise<string[]>} - Array of resolved file paths.
  */
 async function resolveWildcard(wildcardPath) {
-  const prefix = wildcardPath.slice(0, -1);
-  const lastSlash = prefix.lastIndexOf('/');
-  const dir = lastSlash >= 0 ? prefix.slice(0, lastSlash) : '.';
-  const filePrefix = prefix.slice(lastSlash + 1).toLowerCase();
-
   try {
-    const FP = getFilePicker();
-    const result = await FP.browse('data', dir);
-    return (result.files ?? []).filter(f => {
-      const filename = f.split('/').pop().toLowerCase();
-      return filename.startsWith(filePrefix);
-    });
+    const FilePickerClass = foundry.applications.apps.FilePicker.implementation;
+    const result = await FilePickerClass.browse('data', wildcardPath, { wildcard: true });
+    return result.files ?? [];
   } catch (err) {
-    console.warn(`Pack My World | Could not browse "${dir}" for wildcard "${wildcardPath}": ${err.message}`);
+    console.warn(`Pack My World | Could not resolve wildcard "${wildcardPath}": ${err.message}`);
     return [];
   }
 }
 
 /**
  * Checks if a single asset URL is reachable.
- * For local paths, prepends the Foundry base URL.
  * Returns true if the file is broken (404 or network error).
  * @param {string} path
  * @returns {Promise<boolean>}
  */
 async function checkIsBroken(path) {
   try {
-    const url = isExternalUrl(path)
-      ? path
-      : `${window.location.origin}/${path}`;
-    const res = await fetch(url, { method: 'HEAD' });
+    const res = await fetch(getAssetUrl(path), { method: 'HEAD' });
     return !res.ok;
   } catch {
     return true;
@@ -199,6 +196,8 @@ export async function checkBrokenLinks(entries, concurrency = 20) {
 function makeEntry(path, documentName, documentType, documentId, documentSubType = null) {
   if (!path || typeof path !== 'string' || path.trim() === '') return null;
   if (path.startsWith('icons/') || path.startsWith('ui/')) return null;
+  // Virtual textures ("#name") and embedded data are not files.
+  if (path.startsWith('#') || path.startsWith('data:')) return null;
 
   return {
     originalPath: path,
@@ -219,7 +218,7 @@ function makeEntry(path, documentName, documentType, documentId, documentSubType
 /**
  * Creates a wildcard-resolved AssetEntry for a single real file found under a wildcard.
  * @param {string} resolvedFile   - The concrete file path returned by FilePicker.browse.
- * @param {string} wildcardPath   - The original wildcard path (ends with *).
+ * @param {string} wildcardPath   - The original wildcard path (contains a glob).
  * @param {string} documentName
  * @param {AssetEntry['documentType']} documentType
  * @param {string} documentId
@@ -229,7 +228,7 @@ function makeEntry(path, documentName, documentType, documentId, documentSubType
 function makeWildcardEntry(resolvedFile, wildcardPath, documentName, documentType, documentId, documentSubType = null) {
   return {
     originalPath: resolvedFile,
-    proposedPath: buildProposedPath(resolvedFile),
+    proposedPath: buildProposedWildcardPath(resolvedFile),
     type: inferType(resolvedFile),
     documentName,
     documentType,
@@ -243,36 +242,130 @@ function makeWildcardEntry(resolvedFile, wildcardPath, documentName, documentTyp
   };
 }
 
+/** Matches the src attribute of the media tags a journal page can embed. */
+const HTML_SRC_PATTERN = /(<(?:img|video|audio|source)\b[^>]*?\ssrc=)(["'])(.*?)\2/gi;
+
 /** @param {string} html @returns {string[]} */
-function extractImgSrcsFromHtml(html) {
+function extractSrcsFromHtml(html) {
   if (!html) return [];
-  return [...html.matchAll(/<img[^>]+src=["']([^"']+)["']/gi)].map(m => m[1]);
+  return [...html.matchAll(HTML_SRC_PATTERN)].map(m => m[3]);
+}
+
+/**
+ * Rewrites the src attributes that match a key of pathMap, leaving all other text alone.
+ * @param {string} html
+ * @param {Map<string, string>} pathMap
+ * @returns {string}
+ */
+export function replaceSrcsInHtml(html, pathMap) {
+  return html.replace(HTML_SRC_PATTERN, (match, before, quote, src) =>
+    pathMap.has(src) ? `${before}${quote}${pathMap.get(src)}${quote}` : match);
+}
+
+/**
+ * Two different files can end up with the same sanitized name ("Orc 1.png", "orc_1.png").
+ * Gives each source file its own destination so one copy never overwrites another.
+ * @param {AssetEntry[]} entries
+ */
+function resolveDestinationConflicts(entries) {
+  /** @type {Map<string, string>} */
+  const owners = new Map();
+  for (const entry of entries) {
+    // A wildcard only works if its files keep their names; those cannot collide with each other.
+    if (entry.isWildcard) owners.set(entry.proposedPath, entry.originalPath);
+  }
+  for (const entry of entries) {
+    if (entry.isWildcard) continue;
+    const { dir, name, ext } = splitPath(entry.proposedPath);
+    let candidate = entry.proposedPath;
+    for (let n = 2; (owners.get(candidate) ?? entry.originalPath) !== entry.originalPath; n++) {
+      candidate = `${dir}${name}-${n}${ext}`;
+    }
+    owners.set(candidate, entry.originalPath);
+    entry.proposedPath = candidate;
+  }
+}
+
+/**
+ * Reports every asset path stored in a document. Shared by the world and compendium scans.
+ * @param {foundry.abstract.Document} doc
+ * @param {string} label
+ * @param {function(string, string, string=): void} push - Receives (path, label, sceneSubType).
+ */
+function collectDocumentAssets(doc, label, push) {
+  switch (doc.documentName) {
+    case 'Actor':
+      push(doc.img, label);
+      push(doc.prototypeToken?.texture?.src, `${label} › Token`);
+      break;
+    case 'Item':
+    case 'Macro':
+      push(doc.img, label);
+      break;
+    case 'Scene':
+      // Since V14 the scene's images live in its levels, and every scene has at least one.
+      for (const level of doc.levels) {
+        const levelLabel = doc.levels.size > 1 ? `${label} › ${level.name}` : label;
+        push(level.background?.src, levelLabel, 'background');
+        push(level.foreground?.src, `${levelLabel} › Foreground`, 'background');
+        push(level.fog?.src, `${levelLabel} › Fog Overlay`, 'background');
+      }
+      for (const token of doc.tokens) push(token.texture?.src, `${label} › Token: ${token.name}`, 'token');
+      for (const tile of doc.tiles) push(tile.texture?.src, `${label} › Tile`, 'tile');
+      for (const sound of doc.sounds) push(sound.path, `${label} › Sound`, 'sound');
+      break;
+    case 'JournalEntry':
+      for (const page of doc.pages) {
+        push(page.src, `${label} › ${page.name}`);
+        for (const src of extractSrcsFromHtml(page.text?.content)) push(src, `${label} › ${page.name} (inline)`);
+      }
+      break;
+    case 'Playlist':
+      for (const sound of doc.sounds) push(sound.path, `${label} › ${sound.name}`);
+      break;
+    case 'RollTable':
+      push(doc.img, label);
+      for (const result of doc.results) push(result.img, `${label} › ${result.name || result.id}`);
+      break;
+  }
 }
 
 export class AssetScanner {
   /**
    * Scans all world entities and world compendiums for external asset references.
-   * Wildcard paths are resolved to real files via FilePicker.browse.
+   * Wildcard paths are resolved to the real files they match.
    * @returns {Promise<AssetEntry[]>}
    */
   static async scan() {
     const regularEntries = [];
 
-    AssetScanner._scanScenes(regularEntries);
-    AssetScanner._scanActors(regularEntries);
-    AssetScanner._scanItems(regularEntries);
-    AssetScanner._scanJournals(regularEntries);
-    AssetScanner._scanPlaylists(regularEntries);
-    AssetScanner._scanMacros(regularEntries);
-    AssetScanner._scanTables(regularEntries);
+    const collections = {
+      scene: game.scenes,
+      actor: game.actors,
+      item: game.items,
+      journal: game.journal,
+      playlist: game.playlists,
+      macro: game.macros,
+      table: game.tables
+    };
+    for (const [type, collection] of Object.entries(collections)) {
+      for (const doc of collection) {
+        collectDocumentAssets(doc, doc.name, (path, label, subType) => {
+          const e = makeEntry(path, label, type, doc.id, subType);
+          if (e && !e.isAlreadyInWorld) regularEntries.push(e);
+        });
+      }
+    }
     await AssetScanner._scanWorldCompendiums(regularEntries);
 
-    const concrete = regularEntries.filter(e => e !== null && !isWildcardPath(e.originalPath));
-    const wildcardEntries = regularEntries.filter(e => e !== null && isWildcardPath(e.originalPath));
+    const concrete = regularEntries.filter(e => !isWildcardPath(e.originalPath));
+    const wildcardEntries = regularEntries.filter(e => isWildcardPath(e.originalPath));
 
     const resolved = await AssetScanner._resolveWildcardEntries(wildcardEntries);
 
-    return [...concrete, ...resolved];
+    const entries = [...concrete, ...resolved];
+    resolveDestinationConflicts(entries);
+    return entries;
   }
 
   /**
@@ -304,90 +397,6 @@ export class AssetScanner {
     return results;
   }
 
-  /** @param {AssetEntry[]} entries */
-  static _scanScenes(entries) {
-    for (const scene of game.scenes) {
-      const name = scene.name;
-      const id = scene.id;
-      const push = (path, label, subType) => {
-        const e = makeEntry(path, label ?? name, 'scene', id, subType);
-        if (e && !e.isAlreadyInWorld) entries.push(e);
-      };
-      push(scene.background?.src, name, 'background');
-      push(scene.foreground, `${name} › Foreground`, 'background');
-      push(scene.fog?.overlay, `${name} › Fog Overlay`, 'background');
-      for (const token of scene.tokens) push(token.texture?.src, `${name} › Token: ${token.name}`, 'token');
-      for (const tile of scene.tiles) push(tile.texture?.src, `${name} › Tile`, 'tile');
-      for (const sound of scene.sounds) push(sound.path, `${name} › Sound`, 'sound');
-    }
-  }
-
-  /** @param {AssetEntry[]} entries */
-  static _scanActors(entries) {
-    for (const actor of game.actors) {
-      const push = (path, label) => {
-        const e = makeEntry(path, label ?? actor.name, 'actor', actor.id);
-        if (e && !e.isAlreadyInWorld) entries.push(e);
-      };
-      push(actor.img);
-      push(actor.prototypeToken?.texture?.src, `${actor.name} › Token`);
-    }
-  }
-
-  /** @param {AssetEntry[]} entries */
-  static _scanItems(entries) {
-    for (const item of game.items) {
-      const e = makeEntry(item.img, item.name, 'item', item.id);
-      if (e && !e.isAlreadyInWorld) entries.push(e);
-    }
-  }
-
-  /** @param {AssetEntry[]} entries */
-  static _scanJournals(entries) {
-    for (const journal of game.journal) {
-      for (const page of journal.pages) {
-        if (page.src) {
-          const e = makeEntry(page.src, `${journal.name} › ${page.name}`, 'journal', journal.id);
-          if (e && !e.isAlreadyInWorld) entries.push(e);
-        }
-        for (const src of extractImgSrcsFromHtml(page.text?.content)) {
-          const e = makeEntry(src, `${journal.name} › ${page.name} (inline)`, 'journal', journal.id);
-          if (e && !e.isAlreadyInWorld) entries.push(e);
-        }
-      }
-    }
-  }
-
-  /** @param {AssetEntry[]} entries */
-  static _scanPlaylists(entries) {
-    for (const playlist of game.playlists) {
-      for (const sound of playlist.sounds) {
-        const e = makeEntry(sound.path, `${playlist.name} › ${sound.name}`, 'playlist', playlist.id);
-        if (e && !e.isAlreadyInWorld) entries.push(e);
-      }
-    }
-  }
-
-  /** @param {AssetEntry[]} entries */
-  static _scanMacros(entries) {
-    for (const macro of game.macros) {
-      const e = makeEntry(macro.img, macro.name, 'macro', macro.id);
-      if (e && !e.isAlreadyInWorld) entries.push(e);
-    }
-  }
-
-  /** @param {AssetEntry[]} entries */
-  static _scanTables(entries) {
-    for (const table of game.tables) {
-      const eTable = makeEntry(table.img, table.name, 'table', table.id);
-      if (eTable && !eTable.isAlreadyInWorld) entries.push(eTable);
-      for (const result of table.results) {
-        const e = makeEntry(result.img, `${table.name} › ${result.text}`, 'table', table.id);
-        if (e && !e.isAlreadyInWorld) entries.push(e);
-      }
-    }
-  }
-
   /**
    * Scans world-owned compendium packs only.
    * @param {AssetEntry[]} entries
@@ -408,30 +417,7 @@ export class AssetScanner {
         const e = makeEntry(path, label, 'compendium', pack.collection, packLabel);
         if (e && !e.isAlreadyInWorld) entries.push(e);
       };
-      for (const doc of documents) {
-        const label = `[${packLabel}] ${doc.name}`;
-        if (doc.documentName === 'Actor') {
-          push(doc.img, label);
-          push(doc.prototypeToken?.texture?.src, `${label} › Token`);
-        } else if (doc.documentName === 'Item') {
-          push(doc.img, label);
-        } else if (doc.documentName === 'Scene') {
-          push(doc.background?.src, label);
-          for (const t of (doc.tokens ?? [])) push(t.texture?.src, `${label} › Token: ${t.name}`);
-          for (const t of (doc.tiles ?? [])) push(t.texture?.src, `${label} › Tile`);
-        } else if (doc.documentName === 'JournalEntry') {
-          for (const page of (doc.pages ?? [])) {
-            if (page.src) push(page.src, `${label} › ${page.name}`);
-            for (const src of extractImgSrcsFromHtml(page.text?.content))
-              push(src, `${label} › ${page.name} (inline)`);
-          }
-        } else if (doc.documentName === 'RollTable') {
-          push(doc.img, label);
-          for (const r of (doc.results ?? [])) push(r.img, `${label} › ${r.text}`);
-        } else if (doc.documentName === 'Macro') {
-          push(doc.img, label);
-        }
-      }
+      for (const doc of documents) collectDocumentAssets(doc, `[${packLabel}] ${doc.name}`, push);
     }
   }
 }

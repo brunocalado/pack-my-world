@@ -2,6 +2,8 @@
  * @import { AssetEntry } from './asset-scanner.js'
  */
 
+import { buildProposedWildcardPath, replaceSrcsInHtml } from './asset-scanner.js';
+
 /**
  * Applies new paths to world documents based on a resolved asset map.
  * Isolated from the UI layer for clarity and testability.
@@ -13,34 +15,26 @@ export class AssetUpdater {
   // ---------------------------------------------------------------------------
 
   /**
-   * Given a wildcardPath like "modules/dh/token/Acid*" and a confirmed concrete
-   * candidate path like "worlds/myworld/my-assets/modules/dh/token/acid-burrower-01.png",
-   * returns the new wildcard path that points to the same directory with the same stem prefix:
-   * e.g. "worlds/myworld/my-assets/modules/dh/token/acid*"
+   * Points a wildcard at the directory of a confirmed replacement file, keeping its glob:
+   * "modules/dh/token/Acid*" → "worlds/myworld/tokens/Acid*"
    *
    * @param {string} originalWildcard   - e.g. "modules/dh/token/Acid*"
    * @param {string} confirmedPath      - A concrete file under the new directory.
    * @returns {string}
    */
   static buildProposedWildcardFromConfirmed(originalWildcard, confirmedPath) {
-    const prefix     = originalWildcard.slice(0, -1);
-    const stemPrefix = prefix.split('/').pop().toLowerCase();
-    const newDir     = confirmedPath.slice(0, confirmedPath.lastIndexOf('/') + 1);
-    return newDir + stemPrefix + '*';
+    const newDir = confirmedPath.slice(0, confirmedPath.lastIndexOf('/') + 1);
+    return newDir + originalWildcard.split('/').pop();
   }
 
   /**
-   * Given a wildcard AssetEntry that was successfully copied, builds the new wildcard
-   * path inside my-assets/ using the proposedPath directory + sanitized stem prefix.
+   * Builds the wildcard path inside my-assets/ for an entry whose files were copied.
    *
    * @param {AssetEntry} entry
    * @returns {string}
    */
   static buildProposedWildcardFromEntry(entry) {
-    const prefix     = entry.wildcardPath.slice(0, -1);
-    const stemPrefix = prefix.split('/').pop().toLowerCase();
-    const newDir     = entry.proposedPath.slice(0, entry.proposedPath.lastIndexOf('/') + 1);
-    return newDir + stemPrefix + '*';
+    return buildProposedWildcardPath(entry.wildcardPath);
   }
 
   // ---------------------------------------------------------------------------
@@ -116,251 +110,104 @@ export class AssetUpdater {
   // ---------------------------------------------------------------------------
 
   /**
-   * Dispatches to the correct updater based on documentType.
-   * @param {{ documentType: string, documentId: string, documentSubType: string|null, assets: AssetEntry[], pathMap: Map<string,string> }} group
+   * Resolves the group's document, or every document of its compendium, and updates it.
+   * @param {{ documentType: string, documentId: string, pathMap: Map<string,string> }} group
    * @returns {Promise<void>}
    */
-  static async _updateDocument(group) {
-    switch (group.documentType) {
-      case 'scene':      return AssetUpdater._updateScene(group);
-      case 'actor':      return AssetUpdater._updateActor(group);
-      case 'item':       return AssetUpdater._updateItem(group);
-      case 'journal':    return AssetUpdater._updateJournal(group);
-      case 'playlist':   return AssetUpdater._updatePlaylist(group);
-      case 'macro':      return AssetUpdater._updateMacro(group);
-      case 'table':      return AssetUpdater._updateTable(group);
-      case 'compendium': return AssetUpdater._updateCompendium(group);
-      default:
-        throw new Error(`Unknown documentType: ${group.documentType}`);
+  static async _updateDocument({ documentType, documentId, pathMap }) {
+    if (documentType === 'compendium') {
+      const pack = game.packs.get(documentId);
+      if (!pack) throw new Error(`Compendium pack not found: ${documentId}`);
+      if (pack.locked) throw new Error(`Compendium "${pack.metadata.label}" is locked. Unlock it and try again.`);
+      for (const doc of await pack.getDocuments()) await AssetUpdater._updatePaths(doc, pathMap);
+      return;
     }
+
+    const collections = {
+      scene: game.scenes,
+      actor: game.actors,
+      item: game.items,
+      journal: game.journal,
+      playlist: game.playlists,
+      macro: game.macros,
+      table: game.tables
+    };
+    const doc = collections[documentType]?.get(documentId);
+    if (!doc) throw new Error(`Document not found: ${documentType} ${documentId}`);
+    await AssetUpdater._updatePaths(doc, pathMap);
   }
 
   // ---------------------------------------------------------------------------
-  // Per-type updaters
+  // Path replacement
   // ---------------------------------------------------------------------------
 
   /**
-   * Updates scene-level fields and embedded tokens, tiles, and sounds.
-   * @param {{ assets: AssetEntry[], pathMap: Map<string,string>, documentId: string }} group
+   * Rewrites every known asset field of a document and its embedded documents.
+   * Must cover the same fields as collectDocumentAssets in asset-scanner.js.
+   * @param {foundry.abstract.Document} doc
+   * @param {Map<string, string>} pathMap
    * @returns {Promise<void>}
    */
-  static async _updateScene(group) {
-    const scene = game.scenes.get(group.documentId);
-    if (!scene) throw new Error(`Scene not found: ${group.documentId}`);
-
-    const sceneUpdates = {};
-    const tokenUpdates = [];
-    const tileUpdates  = [];
-    const soundUpdates = [];
-
-    for (const asset of group.assets) {
-      const from = (asset.isWildcard && asset.wildcardPath) ? asset.wildcardPath : asset.originalPath;
-      const to   = group.pathMap.get(from);
-      if (!to) continue;
-
-      switch (asset.documentSubType) {
-        case 'background':
-          if (scene.background?.src === from) sceneUpdates['background.src'] = to;
-          if (scene.foreground === from)       sceneUpdates['foreground'] = to;
-          if (scene.fog?.overlay === from)     sceneUpdates['fog.overlay'] = to;
-          break;
-        case 'token': {
-          const matchTokens = scene.tokens.filter(t => (t.texture?.src ?? '') === from);
-          for (const t of matchTokens)
-            tokenUpdates.push({ _id: t.id, 'texture.src': to });
-          break;
-        }
-        case 'tile': {
-          const matchTiles = scene.tiles.filter(t => (t.texture?.src ?? '') === from);
-          for (const t of matchTiles)
-            tileUpdates.push({ _id: t.id, 'texture.src': to });
-          break;
-        }
-        case 'sound': {
-          const matchSounds = scene.sounds.filter(s => s.path === from);
-          for (const s of matchSounds)
-            soundUpdates.push({ _id: s.id, path: to });
-          break;
-        }
+  static async _updatePaths(doc, pathMap) {
+    /** Returns the update for the given fields, or null when none of them changes. */
+    const diff = (target, fields) => {
+      const changes = {};
+      for (const field of fields) {
+        const to = pathMap.get(foundry.utils.getProperty(target, field));
+        if (to) changes[field] = to;
       }
-    }
+      return Object.keys(changes).length ? changes : null;
+    };
 
-    if (Object.keys(sceneUpdates).length) await scene.update(sceneUpdates);
-    if (tokenUpdates.length)  await scene.updateEmbeddedDocuments('Token', tokenUpdates);
-    if (tileUpdates.length)   await scene.updateEmbeddedDocuments('Tile', tileUpdates);
-    if (soundUpdates.length)  await scene.updateEmbeddedDocuments('AmbientSound', soundUpdates);
-  }
+    const updateSelf = async (fields) => {
+      const changes = diff(doc, fields);
+      if (changes) await doc.update(changes);
+    };
 
-  /**
-   * Updates actor portrait and prototype token texture.
-   * @param {{ assets: AssetEntry[], pathMap: Map<string,string>, documentId: string }} group
-   * @returns {Promise<void>}
-   */
-  static async _updateActor(group) {
-    const actor = game.actors.get(group.documentId);
-    if (!actor) throw new Error(`Actor not found: ${group.documentId}`);
+    const updateEmbedded = async (embeddedName, collection, fields) => {
+      const updates = [];
+      for (const child of collection) {
+        const changes = diff(child, fields);
+        if (changes) updates.push({ _id: child.id, ...changes });
+      }
+      if (updates.length) await doc.updateEmbeddedDocuments(embeddedName, updates);
+    };
 
-    const updates = {};
-    for (const asset of group.assets) {
-      const from = (asset.isWildcard && asset.wildcardPath) ? asset.wildcardPath : asset.originalPath;
-      const to   = group.pathMap.get(from);
-      if (!to) continue;
-      if (actor.img === from)                          updates['img'] = to;
-      if (actor.prototypeToken?.texture?.src === from) updates['prototypeToken.texture.src'] = to;
-    }
-    if (Object.keys(updates).length) await actor.update(updates);
-  }
-
-  /**
-   * Updates item image path.
-   * @param {{ assets: AssetEntry[], pathMap: Map<string,string>, documentId: string }} group
-   * @returns {Promise<void>}
-   */
-  static async _updateItem(group) {
-    const item = game.items.get(group.documentId);
-    if (!item) throw new Error(`Item not found: ${group.documentId}`);
-
-    const updates = {};
-    for (const asset of group.assets) {
-      const from = (asset.isWildcard && asset.wildcardPath) ? asset.wildcardPath : asset.originalPath;
-      const to   = group.pathMap.get(from);
-      if (!to) continue;
-      if (item.img === from) updates['img'] = to;
-    }
-    if (Object.keys(updates).length) await item.update(updates);
-  }
-
-  /**
-   * Updates journal page sources and inline HTML content via string replacement.
-   * @param {{ assets: AssetEntry[], pathMap: Map<string,string>, documentId: string }} group
-   * @returns {Promise<void>}
-   */
-  static async _updateJournal(group) {
-    const journal = game.journal.get(group.documentId);
-    if (!journal) throw new Error(`Journal not found: ${group.documentId}`);
-
-    for (const page of journal.pages) {
-      const pageUpdates = {};
-      for (const asset of group.assets) {
-        const from = asset.originalPath;
-        const to   = group.pathMap.get(from);
-        if (!to) continue;
-        if (page.src === from) pageUpdates['src'] = to;
-        if (page.text?.content?.includes(from)) {
-          const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const newContent = (pageUpdates['text.content'] ?? page.text.content).replace(new RegExp(escaped, 'g'), to);
-          pageUpdates['text.content'] = newContent;
+    switch (doc.documentName) {
+      case 'Actor':
+        await updateSelf(['img', 'prototypeToken.texture.src']);
+        break;
+      case 'Item':
+      case 'Macro':
+        await updateSelf(['img']);
+        break;
+      case 'Scene':
+        await updateEmbedded('Level', doc.levels, ['background.src', 'foreground.src', 'fog.src']);
+        await updateEmbedded('Token', doc.tokens, ['texture.src']);
+        await updateEmbedded('Tile', doc.tiles, ['texture.src']);
+        await updateEmbedded('AmbientSound', doc.sounds, ['path']);
+        break;
+      case 'JournalEntry': {
+        const updates = [];
+        for (const page of doc.pages) {
+          const changes = diff(page, ['src']) ?? {};
+          const content = page.text?.content;
+          if (content) {
+            const newContent = replaceSrcsInHtml(content, pathMap);
+            if (newContent !== content) changes['text.content'] = newContent;
+          }
+          if (Object.keys(changes).length) updates.push({ _id: page.id, ...changes });
         }
+        if (updates.length) await doc.updateEmbeddedDocuments('JournalEntryPage', updates);
+        break;
       }
-      if (Object.keys(pageUpdates).length) await page.update(pageUpdates);
-    }
-  }
-
-  /**
-   * Updates playlist sound paths via embedded document update.
-   * @param {{ assets: AssetEntry[], pathMap: Map<string,string>, documentId: string }} group
-   * @returns {Promise<void>}
-   */
-  static async _updatePlaylist(group) {
-    const playlist = game.playlists.get(group.documentId);
-    if (!playlist) throw new Error(`Playlist not found: ${group.documentId}`);
-
-    const soundUpdates = [];
-    for (const sound of playlist.sounds) {
-      for (const asset of group.assets) {
-        const from = asset.originalPath;
-        const to   = group.pathMap.get(from);
-        if (!to) continue;
-        if (sound.path === from) soundUpdates.push({ _id: sound.id, path: to });
-      }
-    }
-    if (soundUpdates.length) await playlist.updateEmbeddedDocuments('PlaylistSound', soundUpdates);
-  }
-
-  /**
-   * Updates macro image path.
-   * @param {{ assets: AssetEntry[], pathMap: Map<string,string>, documentId: string }} group
-   * @returns {Promise<void>}
-   */
-  static async _updateMacro(group) {
-    const macro = game.macros.get(group.documentId);
-    if (!macro) throw new Error(`Macro not found: ${group.documentId}`);
-
-    const updates = {};
-    for (const asset of group.assets) {
-      const from = asset.originalPath;
-      const to   = group.pathMap.get(from);
-      if (!to) continue;
-      if (macro.img === from) updates['img'] = to;
-    }
-    if (Object.keys(updates).length) await macro.update(updates);
-  }
-
-  /**
-   * Updates roll table image and embedded result images.
-   * @param {{ assets: AssetEntry[], pathMap: Map<string,string>, documentId: string }} group
-   * @returns {Promise<void>}
-   */
-  static async _updateTable(group) {
-    const table = game.tables.get(group.documentId);
-    if (!table) throw new Error(`RollTable not found: ${group.documentId}`);
-
-    const tableUpdates = {};
-    const resultUpdates = [];
-
-    for (const asset of group.assets) {
-      const from = asset.originalPath;
-      const to   = group.pathMap.get(from);
-      if (!to) continue;
-      if (table.img === from) tableUpdates['img'] = to;
-      for (const result of table.results) {
-        if (result.img === from) resultUpdates.push({ _id: result.id, img: to });
-      }
-    }
-    if (Object.keys(tableUpdates).length) await table.update(tableUpdates);
-    if (resultUpdates.length) await table.updateEmbeddedDocuments('TableResult', resultUpdates);
-  }
-
-  /**
-   * Updates documents inside a world compendium pack.
-   * Loads all documents and patches matching paths individually.
-   * @param {{ assets: AssetEntry[], pathMap: Map<string,string>, documentId: string }} group
-   * @returns {Promise<void>}
-   */
-  static async _updateCompendium(group) {
-    const pack = game.packs.get(group.documentId);
-    if (!pack) throw new Error(`Compendium pack not found: ${group.documentId}`);
-
-    let documents;
-    try {
-      documents = await pack.getDocuments();
-    } catch (err) {
-      throw new Error(`Could not load compendium "${group.documentId}": ${err.message}`);
-    }
-
-    for (const doc of documents) {
-      const updates = {};
-
-      for (const asset of group.assets) {
-        const from = (asset.isWildcard && asset.wildcardPath) ? asset.wildcardPath : asset.originalPath;
-        const to   = group.pathMap.get(from);
-        if (!to) continue;
-
-        if (doc.documentName === 'Actor') {
-          if (doc.img === from)                          updates['img'] = to;
-          if (doc.prototypeToken?.texture?.src === from) updates['prototypeToken.texture.src'] = to;
-        } else if (doc.documentName === 'Item') {
-          if (doc.img === from) updates['img'] = to;
-        } else if (doc.documentName === 'Scene') {
-          if (doc.background?.src === from) updates['background.src'] = to;
-        } else if (doc.documentName === 'Macro') {
-          if (doc.img === from) updates['img'] = to;
-        } else if (doc.documentName === 'RollTable') {
-          if (doc.img === from) updates['img'] = to;
-        }
-      }
-
-      if (Object.keys(updates).length) await doc.update(updates);
+      case 'Playlist':
+        await updateEmbedded('PlaylistSound', doc.sounds, ['path']);
+        break;
+      case 'RollTable':
+        await updateSelf(['img']);
+        await updateEmbedded('TableResult', doc.results, ['img']);
+        break;
     }
   }
 }

@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### [Breaking]
+- Foundry V14 is now the minimum version.
+
+### [Fixed]
+- Scene backgrounds, foregrounds and fog overlays are found and updated in every scene level.
+- Apply Path Updates now covers scenes, journals, playlists and roll table results stored in world compendiums. A locked compendium is reported as an error.
+- Random token wildcards keep working after the files are copied, including patterns such as `Acid*.webp`.
+- A file rejected by the server is reported as failed instead of copied.
+- Two files whose names become identical after cleanup no longer overwrite each other.
+- Inline journal audio and video are included, and only the `src` of media tags is rewritten.
+- Works on servers with a route prefix, and the report is readable in the light theme.
+
+### [Changed]
+- Each file is copied only once, even when many documents use it.
+
 ### [Added]
 - Editable "Current Path" column: hover to reveal a pen icon, click to manually type a replacement path. Confirmed overrides feed into Apply Path Updates like auto-matched candidates.
 - Phase 3: "Apply Path Updates" button writes confirmed new paths back into world documents using `Document#update()`.
