@@ -7,6 +7,7 @@
 
 ### [Added]
 - Images of the items inside actors are scanned, copied and updated, in the world and in its compendiums.
+- Images changed only on an unlinked token, including those of its own items, are handled too.
 
 ### [Fixed]
 - Scene backgrounds, foregrounds and fog overlays are found and updated in every scene level.

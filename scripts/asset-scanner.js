@@ -287,6 +287,19 @@ function resolveDestinationConflicts(entries) {
 }
 
 /**
+ * Returns the actor data an unlinked token stores for itself, or null for a linked
+ * token and for one whose base actor no longer exists, since it has no usable actor.
+ * Reads the source data: the prepared delta also lists items inherited from the base actor,
+ * which are already handled with that actor.
+ * @param {TokenDocument} token
+ * @returns {{ img?: string, items?: object[] }|null}
+ */
+export function getTokenOverrides(token) {
+  if (token.actorLink || !token.actor) return null;
+  return token.toObject().delta ?? null;
+}
+
+/**
  * Reports every asset path stored in a document. Shared by the world and compendium scans.
  * @param {foundry.abstract.Document} doc
  * @param {string} label
@@ -311,7 +324,15 @@ function collectDocumentAssets(doc, label, push) {
         push(level.foreground?.src, `${levelLabel} › Foreground`, 'background');
         push(level.fog?.src, `${levelLabel} › Fog Overlay`, 'background');
       }
-      for (const token of doc.tokens) push(token.texture?.src, `${label} › Token: ${token.name}`, 'token');
+      for (const token of doc.tokens) {
+        const tokenLabel = `${label} › Token: ${token.name}`;
+        push(token.texture?.src, tokenLabel, 'token');
+        const overrides = getTokenOverrides(token);
+        push(overrides?.img, `${tokenLabel} › Actor`, 'token');
+        for (const item of overrides?.items ?? []) {
+          push(item.img, `${tokenLabel} › Item: ${item.name}`, 'token');
+        }
+      }
       for (const tile of doc.tiles) push(tile.texture?.src, `${label} › Tile`, 'tile');
       for (const sound of doc.sounds) push(sound.path, `${label} › Sound`, 'sound');
       break;

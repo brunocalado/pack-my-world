@@ -2,7 +2,7 @@
  * @import { AssetEntry } from './asset-scanner.js'
  */
 
-import { buildProposedWildcardPath, replaceSrcsInHtml } from './asset-scanner.js';
+import { buildProposedWildcardPath, getTokenOverrides, replaceSrcsInHtml } from './asset-scanner.js';
 
 /**
  * Applies new paths to world documents based on a resolved asset map.
@@ -173,6 +173,21 @@ export class AssetUpdater {
       if (updates.length) await doc.updateEmbeddedDocuments(embeddedName, updates);
     };
 
+    // Written through the token's actor: in 14.371, a Token update that carries the delta can make
+    // the server drop the token's own items.
+    const updateTokenOverrides = async () => {
+      for (const token of doc.tokens) {
+        const overrides = getTokenOverrides(token);
+        if (!overrides) continue;
+        const changes = diff(overrides, ['img']);
+        const items = (overrides.items ?? [])
+          .filter(item => pathMap.has(item.img))
+          .map(item => ({ _id: item._id, img: pathMap.get(item.img) }));
+        if (changes) await token.actor.update(changes);
+        if (items.length) await token.actor.updateEmbeddedDocuments('Item', items);
+      }
+    };
+
     switch (doc.documentName) {
       case 'Actor':
         await updateSelf(['img', 'prototypeToken.texture.src']);
@@ -185,6 +200,7 @@ export class AssetUpdater {
       case 'Scene':
         await updateEmbedded('Level', doc.levels, ['background.src', 'foreground.src', 'fog.src']);
         await updateEmbedded('Token', doc.tokens, ['texture.src']);
+        await updateTokenOverrides();
         await updateEmbedded('Tile', doc.tiles, ['texture.src']);
         await updateEmbedded('AmbientSound', doc.sounds, ['path']);
         break;
