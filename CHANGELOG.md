@@ -5,6 +5,9 @@
 ### [Breaking]
 - Foundry V14 is now the minimum version.
 
+### [Added]
+- Images of the items inside actors are scanned, copied and updated, in the world and in its compendiums.
+
 ### [Fixed]
 - Scene backgrounds, foregrounds and fog overlays are found and updated in every scene level.
 - Apply Path Updates now covers scenes, journals, playlists and roll table results stored in world compendiums. A locked compendium is reported as an error.

@@ -176,6 +176,7 @@ export class AssetUpdater {
     switch (doc.documentName) {
       case 'Actor':
         await updateSelf(['img', 'prototypeToken.texture.src']);
+        await updateEmbedded('Item', doc.items, ['img']);
         break;
       case 'Item':
       case 'Macro':

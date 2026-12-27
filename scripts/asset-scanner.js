@@ -297,6 +297,7 @@ function collectDocumentAssets(doc, label, push) {
     case 'Actor':
       push(doc.img, label);
       push(doc.prototypeToken?.texture?.src, `${label} › Token`);
+      for (const item of doc.items) push(item.img, `${label} › Item: ${item.name}`);
       break;
     case 'Item':
     case 'Macro':
